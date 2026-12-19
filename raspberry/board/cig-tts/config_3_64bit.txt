@@ -1,0 +1,8 @@
+arm_64bit=1
+kernel=Image
+dtparam=audio=on
+audio_pwm_mode=2
+enable_uart=1
+core_freq=250
+core_freq_min=250
+disable_splash=1

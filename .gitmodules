@@ -1,0 +1,3 @@
+[submodule "raspberry/buildroot"]
+	path = raspberry/buildroot
+	url = https://gitlab.com/buildroot.org/buildroot.git

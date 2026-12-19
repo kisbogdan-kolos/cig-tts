@@ -1,0 +1,29 @@
+#!/bin/sh
+
+case "$1" in
+  start)
+    echo "Starting BlueALSA A2DP receiver..."
+    /usr/bin/bluealsa -p a2dp-sink >/dev/null 2>&1 &
+    sleep 1
+
+    # Power on and keep discoverable/pairable
+    bluetoothctl <<EOF >/dev/null 2>&1
+power on
+pairable on
+discoverable on
+EOF
+
+    # Auto-accept pairing requests (headless)
+    /usr/bin/bt-agent -c NoInputNoOutput -d >/dev/null 2>&1
+
+    # Max out 3.5mm jack hardware volume (adjust mixer name if needed)
+    amixer -c Headphones sset Headphone 100% >/dev/null 2>&1 || \
+      amixer sset PCM 100% >/dev/null 2>&1 || true
+
+    # Route incoming A2DP audio to the 3.5mm jack (single phone plays at a time)
+    /usr/bin/bluealsa-aplay --single-audio -D plughw:CARD=Headphones,DEV=0 00:00:00:00:00:00 >/dev/null 2>&1 &
+    ;;
+  stop)
+    killall bluealsa-aplay bt-agent bluealsa 2>/dev/null || true
+    ;;
+esac
