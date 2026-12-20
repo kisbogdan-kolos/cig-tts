@@ -4,16 +4,26 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"math"
+	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
+	serialDevice = "/dev/ttyS0"
+	serialBaud   = 115200
+	defaultLang  = "en"
+
+	espeakRate  = 22050 // default WAV sample rate from espeak-ng/espeak --stdout
+	espeakSpeed = "160" // words per minute (default is 175)
+
 	sampleRate   = 48000
 	channels     = 2
 	bytesPerSamp = 2 // S16_LE
@@ -21,12 +31,34 @@ const (
 	chunkFrames  = 1024 // ~21 ms per chunk
 	chunkBytes   = chunkFrames * frameBytes
 
-	piperRate = 22050
 	duckLevel = 0.20 // 20% BT volume during TTS
 	fadeMs    = 50   // 50 ms smooth fade
 )
 
-// Ring-like thread-safe PCM byte queue
+// Optional friendly mappings to espeak-ng voice names.
+// Any code not listed here is passed directly to -v (e.g. "hu", "de", "fr", "es").
+var voiceAliases = map[string]string{
+	"en":    "en-us",
+	"en-gb": "en-gb",
+	"en-us": "en-us",
+	"hu":    "hu",
+	"de":    "de",
+	"fr":    "fr",
+	"es":    "es",
+}
+
+type serialMessage struct {
+	Type string `json:"type"`
+	Lang string `json:"lang"`
+	Text string `json:"text"`
+}
+
+type ttsRequest struct {
+	lang string
+	text string
+}
+
+// Thread-safe PCM byte queue
 type pcmQueue struct {
 	mu  sync.Mutex
 	buf []byte
@@ -41,7 +73,6 @@ func (q *pcmQueue) Write(p []byte) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.buf = append(q.buf, p...)
-	// Drop oldest audio if buffer grows too large (prevents runaway latency)
 	if len(q.buf) > q.max {
 		drop := len(q.buf) - q.max
 		drop -= drop % frameBytes
@@ -54,7 +85,6 @@ func (q *pcmQueue) ReadChunk(dst []byte) int {
 	defer q.mu.Unlock()
 	n := copy(dst, q.buf)
 	if n > 0 {
-		// Shift remaining bytes to front
 		rem := len(q.buf) - n
 		copy(q.buf[:rem], q.buf[n:])
 		q.buf = q.buf[:rem]
@@ -69,25 +99,66 @@ func (q *pcmQueue) Len() int {
 }
 
 var (
-	btQueue  = newPCMQueue(sampleRate * frameBytes / 2)  // max 500 ms BT buffer
-	ttsQueue = newPCMQueue(sampleRate * frameBytes * 10) // max 10 s TTS buffer
+	btQueue   = newPCMQueue(sampleRate * frameBytes / 2)  // max 500 ms BT buffer
+	ttsQueue  = newPCMQueue(sampleRate * frameBytes * 15) // max 15 s TTS buffer
+	ttsReqCh  = make(chan ttsRequest, 16)
+	espeakBin string
 )
 
-// startBluetoothCapture runs bluealsa-aplay outputting raw PCM to stdout
+func resolveEspeakBinary() (string, error) {
+	for _, name := range []string{"espeak-ng", "espeak"} {
+		if path, err := exec.LookPath(name); err == nil {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("neither espeak-ng nor espeak found in PATH")
+}
+
+func resolveVoice(lang string) string {
+	l := strings.ToLower(strings.TrimSpace(lang))
+	l = strings.ReplaceAll(l, "_", "-")
+	if l == "" {
+		l = defaultLang
+	}
+	if v, ok := voiceAliases[l]; ok {
+		return v
+	}
+	// Pass unknown codes through directly (e.g. "it", "pl", "nl"); espeak-ng handles them
+	return l
+}
+
+func enqueueTTS(lang, text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	lang = strings.ToLower(strings.TrimSpace(lang))
+	if lang == "" {
+		lang = defaultLang
+	}
+	select {
+	case ttsReqCh <- ttsRequest{lang: lang, text: text}:
+	default:
+		log.Printf("TTS queue full, dropping message: %q", text)
+	}
+}
+
+func startTTSWorker() {
+	go func() {
+		for req := range ttsReqCh {
+			if err := speakText(req.lang, req.text); err != nil {
+				log.Printf("TTS error (%s, %q): %v", req.lang, req.text, err)
+			}
+		}
+	}()
+}
+
+// startBluetoothCapture reads raw S16_LE stereo PCM from BlueALSA via arecord
 func startBluetoothCapture() {
 	go func() {
 		buf := make([]byte, chunkBytes)
 		for {
 			cmd := exec.Command(
-				"/usr/bin/bluealsa-aplay",
-				"--single-audio",
-				"--pcm=default",
-				"-D", "plughw:CARD=Headphones,DEV=0", // overridden below via --raw?
-				"00:00:00:00:00:00",
-			)
-			// Note: bluealsa-aplay prints audio to ALSA, not stdout.
-			// Use arecord on BlueALSA's capture PCM instead (cleanest raw stdout):
-			cmd = exec.Command(
 				"/usr/bin/arecord",
 				"-D", "bluealsa",
 				"-f", "S16_LE",
@@ -122,21 +193,118 @@ func startBluetoothCapture() {
 	}()
 }
 
-// speakText runs Piper TTS, resamples 22050 Hz mono -> 48000 Hz stereo, and queues it
-func speakText(text string) error {
-	cmd := exec.Command(
-		"/usr/bin/piper",
-		"--model", "/opt/piper/en_US-lessac-medium.onnx",
-		"--output-raw",
-	)
-	cmd.Stdin = bytes.NewBufferString(text + "\n")
-	rawMono, err := cmd.Output()
+func configureSerial(path string, baud int) error {
+	out, err := exec.Command(
+		"stty", "-F", path,
+		fmt.Sprintf("%d", baud),
+		"raw", "clocal", "-echo", "-echoe", "-echok", "-crtscts",
+	).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("stty failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func readSerialLoop(path string) error {
+	if err := configureSerial(path, serialBaud); err != nil {
+		return err
+	}
+
+	f, err := os.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
-	stereo48k := resampleMonoToStereo48k(rawMono, piperRate)
-	ttsQueue.Write(stereo48k)
-	return nil
+	defer f.Close()
+
+	log.Printf("Serial: listening on %s at %d baud", path, serialBaud)
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+
+		var msg serialMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			log.Printf("Serial: invalid JSON %q: %v", line, err)
+			continue
+		}
+
+		if strings.ToLower(msg.Type) != "tts" {
+			log.Printf("Serial: ignoring message type %q", msg.Type)
+			continue
+		}
+
+		enqueueTTS(msg.Lang, msg.Text)
+	}
+	return scanner.Err()
+}
+
+func startSerialReader() {
+	go func() {
+		for {
+			if err := readSerialLoop(serialDevice); err != nil {
+				log.Printf("Serial: reader error: %v", err)
+			}
+			time.Sleep(time.Second)
+		}
+	}()
+}
+
+// speakText runs espeak-ng/espeak, strips the 44-byte WAV header, and streams resampled PCM
+func speakText(lang, text string) error {
+	voice := resolveVoice(lang)
+	cmd := exec.Command(espeakBin, "--stdout", "-v", voice, "-s", espeakSpeed)
+	cmd.Stdin = bytes.NewBufferString(text + "\n")
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	// Strip standard 44-byte RIFF/WAVE header (22050 Hz, mono, S16_LE)
+	wavHeader := make([]byte, 44)
+	if _, err := io.ReadFull(stdout, wavHeader); err != nil {
+		_ = cmd.Wait()
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return nil
+		}
+		return fmt.Errorf("failed reading WAV header: %w", err)
+	}
+
+	rawBuf := make([]byte, 2048) // ~46 ms at 22050 Hz mono
+	var carry []byte
+
+	for {
+		n, err := stdout.Read(rawBuf)
+		if n > 0 {
+			chunk := rawBuf[:n]
+			if len(carry) > 0 {
+				chunk = append(carry, chunk...)
+				carry = nil
+			}
+			// Keep even byte count for 16-bit S16_LE samples
+			if len(chunk)%2 != 0 {
+				carry = []byte{chunk[len(chunk)-1]}
+				chunk = chunk[:len(chunk)-1]
+			}
+			if len(chunk) >= 4 {
+				ttsQueue.Write(resampleMonoToStereo48k(chunk, espeakRate))
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			_ = cmd.Wait()
+			return err
+		}
+	}
+
+	return cmd.Wait()
 }
 
 // Linear interpolation resampler: srcRate mono S16_LE -> 48000 Hz stereo S16_LE
@@ -179,7 +347,12 @@ func clamp16(v float64) int16 {
 }
 
 func main() {
-	go startBTAgent()
+	var err error
+	espeakBin, err = resolveEspeakBinary()
+	if err != nil {
+		log.Fatalf("TTS init failed: %v", err)
+	}
+	log.Printf("TTS: using %s", espeakBin)
 
 	// Single process owning the 3.5mm jack
 	aplay := exec.Command(
@@ -203,17 +376,10 @@ func main() {
 		_ = aplay.Wait()
 	}()
 
+	startTTSWorker()
 	startBluetoothCapture()
-
-	// Optional: trigger TTS from stdin during testing (swap with /dev/ttyS0 later)
-	go func() {
-		scanner := bufio.NewScanner(bytes.NewReader(nil)) // replace with serial.Open("/dev/ttyS0")
-		for scanner.Scan() {
-			if err := speakText(scanner.Text()); err != nil {
-				log.Printf("TTS error: %v", err)
-			}
-		}
-	}()
+	startSerialReader()
+	go startBTAgent()
 
 	// Audio mixer loop
 	btChunk := make([]byte, chunkBytes)
@@ -236,7 +402,6 @@ func main() {
 		}
 
 		for f := 0; f < chunkFrames; f++ {
-			// Smooth per-sample gain ramp
 			if btGain > targetGain {
 				btGain -= fadeStep
 				if btGain < targetGain {

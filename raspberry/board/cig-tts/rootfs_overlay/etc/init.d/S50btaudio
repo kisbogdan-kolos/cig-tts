@@ -20,6 +20,6 @@ EOF
     /usr/bin/cig-tts >/tmp/cig-tts.log 2>&1 &
     ;;
   stop)
-    killall cig-tts bluealsa-aplay bt-agent bluealsa 2>/dev/null || true
+    killall cig-tts bluealsa-aplay bluealsa 2>/dev/null || true
     ;;
 esac
